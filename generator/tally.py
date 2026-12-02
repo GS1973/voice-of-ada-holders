@@ -37,6 +37,7 @@ full chain revalidation). Every session here is small on purpose: work_mem
 statement timeout, so a query that grows is cancelled by the server itself.
 """
 import gzip
+import hashlib
 import json
 import os
 import sys
@@ -110,9 +111,40 @@ REGISTERED_BEFORE = """
 
 
 def live_credentials(cur, tip_tx):
-    """Stake keys registered now, with the tx of their current registration."""
+    """Stake keys registered now, with the tx of their current registration
+    (live), and the same keys by the hex of their hash, split as the
+    eligibility files are (live_key). Both stay on the server: the run asks
+    for counts and for the files that changed, never for the whole list."""
     cur.execute("create temp table live as " + REGISTERED_BEFORE, {'t': tip_tx + 1})
     cur.execute("create unique index on live(addr_id); analyze live")
+    cur.execute("""
+        create temp table live_key as
+        select substr(k.h, 3, %(p)s) as shard, substr(k.h, 3 + %(p)s) as rest, k.reg_tx
+        from (select encode(sa.hash_raw, 'hex') as h, l.reg_tx
+              from live l join stake_address sa on sa.id = l.addr_id) k""", {'p': ELIG_PREFIX})
+    cur.execute('create index on live_key(shard collate "C", rest collate "C"); analyze live_key')
+
+
+def registered_before(cur, tx_ids):
+    """Per transaction number: how many live keys have their current
+    registration before it (a wallet may answer an action if its registration
+    has a lower number than the proposal). And the number of live keys.
+
+    One pass over live on the server: width_bucket gives, per key, how many of
+    the sorted numbers are <= its reg_tx, so reg_tx < points[k] is bucket <= k.
+    Until 2026-12-02 the run fetched every reg_tx (1.46 million numbers) and
+    bisected here."""
+    points = sorted(set(tx_ids))
+    counts = dict(q(cur, "select width_bucket(reg_tx, %(p)s::bigint[]), count(*) from live group by 1",
+                    {'p': points})) if points else {}
+    total = q(cur, "select count(*) from live")[0][0]
+    if points and sum(counts.values()) != total:
+        sys.exit(f"registered_before: the buckets hold {sum(counts.values())} keys, live holds {total}")
+    out, run = {}, 0
+    for k, x in enumerate(points):
+        run += counts.get(k, 0)
+        out[x] = run
+    return out, total
 
 
 def epoch_first_tx(cur, epoch):
@@ -145,6 +177,18 @@ ELIG_DIR = os.path.expanduser(os.environ.get('TVOAH_ELIG_DIR', '~/.cache/tvoah/e
 ELIG_PREFIX = 3
 
 
+def shard_body(keys):
+    """The bytes of one eligibility file: {rest of the key hash: reg_tx}."""
+    return (json.dumps(keys, sort_keys=True, separators=(',', ':')) + '\n').encode()
+
+
+def shard_digest(keys):
+    """(number of keys, md5 of 'rest:reg_tx,rest:reg_tx,...' in the order of
+    rest). The server computes the same over live_key; equal means the file
+    holds exactly what the server holds for that shard."""
+    return len(keys), hashlib.md5(','.join(f'{k}:{keys[k]}' for k in sorted(keys)).encode()).hexdigest()
+
+
 def eligibility_shards(cur):
     """Per registered stake key: db-sync's number for the transaction of its
     current registration, comparable with an action's 'pos' from the same
@@ -153,29 +197,57 @@ def eligibility_shards(cur):
     Split by the first three hex digits of the key hash into 4096 files of
     about 25 kB, so that a connected wallet fetches only its own. A file is
     rewritten only when its content changed, so that publishing copies only
-    those; a db-sync rebuild renumbers, and then every file changes once."""
-    rows = q(cur, """
-        select encode(sa.hash_raw, 'hex'), l.reg_tx
-        from live l join stake_address sa on sa.id = l.addr_id""")   # live holds keys only (0xe1)
-    shards = {}
-    for raw, reg_tx in rows:
-        h = raw[2:]
-        shards.setdefault(h[:ELIG_PREFIX], {})[h[ELIG_PREFIX:]] = reg_tx
+    those; a db-sync rebuild renumbers, and then every file changes once.
+
+    The server computes count and digest per shard (4096 rows); each file on
+    disk is held against them, and only the keys of the shards that differ
+    are fetched: a handful per run (median 3 of 4096 on 2026-12-02). Until
+    that day every run fetched all 1.46 million keys, about 130 MB out of the
+    db-sync VM every quarter of an hour, and its emulated network card stalled
+    under such bursts. What is written is checked
+    against the server's digest before the run goes on, and the files on disk
+    must then hold exactly as many keys as live."""
+    server = {s: (n, d) for s, n, d in q(cur, """
+        select shard, count(*), md5(string_agg(rest || ':' || reg_tx, ',' order by rest collate "C"))
+        from live_key group by shard""")}
     os.makedirs(ELIG_DIR, exist_ok=True)
-    changed = 0
-    for n in range(16 ** ELIG_PREFIX):
-        name = f'{n:0{ELIG_PREFIX}x}'
-        body = (json.dumps(shards.get(name, {}), sort_keys=True, separators=(',', ':')) + '\n').encode()
-        path = os.path.join(ELIG_DIR, name + '.json')
+    names = [f'{n:0{ELIG_PREFIX}x}' for n in range(16 ** ELIG_PREFIX)]
+    unknown = sorted(set(server) - set(names))
+    if unknown:
+        sys.exit(f"eligibility: the server names shards that are no file: {unknown[:5]}")
+    differ, on_disk = [], 0
+    for name in names:
+        want = server.get(name, (0, None))
         try:
-            with open(path, 'rb') as f:
-                if f.read() == body:
-                    continue
-        except OSError:
-            pass
-        write_atomic(path, lambda f: f.write(body))
-        changed += 1
-    return len(rows), changed
+            with open(os.path.join(ELIG_DIR, name + '.json'), 'rb') as f:
+                body = f.read()
+            keys = json.loads(body)
+            # the file must be exactly what this function writes, not merely the same keys
+            same = (body == shard_body(keys)
+                    and (shard_digest(keys) == want if want[0] else not keys))
+        except (OSError, ValueError):
+            same = False
+        if same:
+            on_disk += want[0]
+        else:
+            differ.append(name)
+    fetched = {name: {} for name in differ}
+    if differ:
+        for shard, rest, reg_tx in q(cur, """
+                select shard, rest, reg_tx from live_key where shard = any(%(s)s)""", {'s': differ}):
+            fetched[shard][rest] = reg_tx
+    for name in differ:
+        keys = fetched[name]
+        want = server.get(name, (0, None))
+        if (shard_digest(keys) != want) if want[0] else bool(keys):
+            sys.exit(f"eligibility: shard {name} as fetched is not what the server counted "
+                     f"({len(keys)} keys against {want[0]})")
+        write_atomic(os.path.join(ELIG_DIR, name + '.json'), lambda f, keys=keys: f.write(shard_body(keys)))
+        on_disk += len(keys)
+    total = sum(n for n, _ in server.values())
+    if on_disk != total:
+        sys.exit(f"eligibility: the files hold {on_disk} keys, the server {total}")
+    return total, len(differ)
 
 
 def write_atomic(path, write):
@@ -242,13 +314,14 @@ def light(out_path):
     cur = connect(timeout_min=10)
     tip_block, tip_epoch, tip_time, tip_tx, tip_slot = pin_tip(cur)
     live_credentials(cur, tip_tx)
-    reg_txs = [r[0] for r in q(cur, "select reg_tx from live order by reg_tx")]
+    before, registered = registered_before(cur, [r[0] for r in q(cur, """
+        select distinct tx_id from gov_action_proposal where tx_id <= %(t)s""", {'t': tip_tx})])
     snap = load_snapshot()
     if snap and snap['by_addr'] is None:
         print("ADA snapshot has no addr_id (made by an older release); the ada run makes a new one")
 
     def eligible_before(tx_id):
-        heads = bisect_left(reg_txs, tx_id)           # wallets registered before tx_id, still registered
+        heads = before[tx_id]                         # wallets registered before tx_id, still registered
         ada = None
         if snap:
             i = bisect_left(snap['reg_tx'], tx_id)
@@ -352,7 +425,7 @@ def light(out_path):
         'tally': {'block': tip_block, 'epoch': tip_epoch, 'slot': tip_slot,
                   'time': tip_time.replace(tzinfo=timezone.utc).isoformat().replace('+00:00', 'Z'),
                   'ada_epoch': snap['epoch'] if snap else None},
-        'eligible': {'credentials': len(reg_txs),
+        'eligible': {'credentials': registered,
                      'ada': (snap['cum'][-1] // LOVELACE) if snap and snap['cum'] else None},
         'answers': answer_summary,
         'news': news(actions, records, tip_time, tip_epoch),
@@ -367,7 +440,7 @@ def light(out_path):
         ensure_ascii=False, sort_keys=True) + '\n').encode()))
     write_atomic(out_path, lambda f: f.write((json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode()))
     print(f"tally at block {tip_block}, epoch {tip_epoch}: {len(actions)} actions, "
-          f"{len(reg_txs)} wallets, ada from epoch {snap['epoch'] if snap else 'none'}; "
+          f"{registered} wallets, ada from epoch {snap['epoch'] if snap else 'none'}; "
           f"answers: {answer_summary}; eligibility: {elig_count} keys, {elig_changed} files changed; "
           f"closed actions: {frozen}")
 

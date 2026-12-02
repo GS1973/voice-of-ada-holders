@@ -10,8 +10,10 @@
 # SITE_HOST:SITE_DIR. These come from the environment (the timers read
 # ~/.config/tvoah/env); there are no defaults, so no host is assumed.
 # Guards, because the db-sync machine also carries the node:
-#   - one run at a time (flock); a run that finds the lock held exits 0
-#   - the ada run starts only with enough free memory on the VM, and only
+#   - one run at a time (flock); a light run that finds the lock held exits 0,
+#     the ada run waits for it
+#   - the ada run waits for enough free memory on the VM (wait_memory.sh, six
+#     hours at most, then it fails), and makes a snapshot only
 #     when the snapshot is from an earlier epoch or lacks the ADA per key
 #     (addr_id, which the ADA behind the answers and closed actions need)
 #   - translation runs only when nothing else is on the GPU (any compute
@@ -33,8 +35,19 @@ MIN_FREE_GB="${MIN_FREE_GB:-12}"
 export TVOAH_ADA_SNAPSHOT="${TVOAH_ADA_SNAPSHOT:-$HOME/.cache/tvoah/ada_snapshot.json.gz}"
 
 mkdir -p "$STATE"
+# The ada run waits for the memory margin on the db-sync VM before it takes the
+# run lock: a wait under the lock would hold back the quarter-hour tally for as
+# long as it lasts. Without the margin after the wait it fails. Until 2026-12-01
+# it gave up at the first reading with exit 0, eleven times since 2026-09-27 and
+# nearly always the morning after an epoch boundary: the day the snapshot is due.
+if [ "$MODE" = ada ]; then
+    "$HERE/wait_memory.sh" "$DBSYNC_HOST" "$MIN_FREE_GB" "${MEM_POLL_S:-300}" "${MEM_MAX_WAIT_S:-21600}"
+fi
 exec 9>"$STATE/run.lock"
-if ! flock -n 9; then
+if [ "$MODE" = ada ]; then
+    # The ada run waits for a tally that is running; it does not skip its day.
+    flock -w 1800 9 || { echo "another tvoah run still holds the lock after 30 min; no ada snapshot" >&2; exit 1; }
+elif ! flock -n 9; then
     echo "another tvoah run holds the lock; skipping this $MODE run"
     exit 0
 fi
@@ -54,11 +67,6 @@ done
 export TVOAH_DSN="host=127.0.0.1 port=${LOCAL_PORT} dbname=cexplorer user=tvoah_ro"
 
 if [ "$MODE" = ada ]; then
-    free_kb="$(ssh "$DBSYNC_HOST" "awk '/MemAvailable/{print \$2}' /proc/meminfo")"
-    if [ "$free_kb" -lt $((MIN_FREE_GB * 1024 * 1024)) ]; then
-        echo "db-sync VM has $((free_kb / 1024 / 1024)) GB available, below ${MIN_FREE_GB} GB; not starting the ada snapshot"
-        exit 0
-    fi
     current="$(python3 -c 'import os,psycopg2; c=psycopg2.connect(os.environ["TVOAH_DSN"]).cursor(); c.execute("select max(epoch_no) from block"); print(c.fetchone()[0])')"
     have="$(python3 -c 'import gzip,json,os; p=os.environ["TVOAH_ADA_SNAPSHOT"]; s=json.loads(gzip.decompress(open(p,"rb").read())) if os.path.exists(p) else {}; print(s["epoch"] if "addr_id" in s else -1)')"
     if [ "$have" -ge "$current" ]; then

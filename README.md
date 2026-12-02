@@ -32,11 +32,26 @@ backend, no cookies.
 
 ## The generator
 
+`generator/run_tally.sh ada` (once per epoch, the ADA per wallet) waits for the
+memory margin on the machine that runs db-sync before it starts
+(`generator/wait_memory.sh`, tests in `generator/tests/`): a reading every five
+minutes, six hours at most, and a failure without the margin after that. Until
+2026-12-01 it gave up at the first reading without an error, eleven times since
+2026-09-27 and nearly always the morning after an epoch boundary, so the tally
+of that day used the ADA of the epoch before. It waits before it takes the run
+lock, so the quarter-hour tally goes on meanwhile.
+
 `generator/run_tally.sh light` runs three steps and publishes `data.json`, `answers.json` and
 `elig/`:
 
 1. `tally.py`: governance actions, eligible stake keys and the answers under label 1695, read
-   from cardano-db-sync in one REPEATABLE READ transaction (read-only role).
+   from cardano-db-sync in one REPEATABLE READ transaction (read-only role). The list of
+   registered stake keys (1.46 million) stays on the db-sync server: per action the server
+   counts the keys registered before it, and per eligibility file it gives a count and a
+   digest; a file on disk is held against them and only the keys of the files that differ are
+   fetched (a handful per run), then checked against the server's digest. Until 2026-12-02
+   every run fetched the whole list, about 150 MB each quarter of an hour; now it is about
+   1 MB, and what is published is the same byte for byte.
 2. `anchors.py`: each action's anchored document, kept only if its bytes hash to the value on
    chain; title and abstract come from it.
 3. `translate.py`: Spanish and Japanese machine translation of those texts with a local model
@@ -62,6 +77,15 @@ What it needs:
   as a release and loads the timers.
 
 ## Tests
+
+Against db-sync, by hand after a change to the eligibility code in `generator/tally.py`
+(it pulls the whole list once, about 150 MB, so it is on no timer):
+
+- `TVOAH_DSN=... python3 generator/tests/elig_equivalence.py`: in one transaction it builds
+  the 4096 eligibility files and the wallets per action from the whole list, as every run did
+  until 2026-12-02, and holds the selective code against them: from an empty directory, on a
+  second run (nothing may be written), and after six kinds of damage to files (exactly those
+  six must be rewritten).
 
 Run against a published tally (`data.json` from the site):
 

@@ -6,6 +6,10 @@ After=network-online.target
 Type=oneshot
 # DBSYNC_HOST, SITE_HOST, SITE_DIR, TVOAH_QWEN (see run_tally.sh)
 EnvironmentFile=%h/.config/tvoah/env
-ExecStart=%h/.local/opt/tvoah/current/run_tally.sh ada
-TimeoutStartSec=60min
+# One job at a time against the db-sync VM (flock): the daily jobs that wait for
+# its memory margin would otherwise all start in the minute it comes back.
+# -o: the job itself does not hold the lock, so nothing it leaves behind can.
+# The wait for the margin is six hours at most (wait_memory.sh).
+ExecStart=/usr/bin/flock -o %h/.local/state/dbsync-vm.lock %h/.local/opt/tvoah/current/run_tally.sh ada
+TimeoutStartSec=10h
 Nice=10
